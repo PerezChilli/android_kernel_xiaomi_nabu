@@ -167,6 +167,9 @@ struct usbpd_pm {
 
 	bool	pd_active;
 	bool	pps_supported;
+	bool	charge_limit_paused;
+	bool	charge_limit_fixed_pdo;
+	bool	stop_sw;
 
 	int	request_voltage;
 	int	request_current;

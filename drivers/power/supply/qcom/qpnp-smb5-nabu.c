@@ -26,7 +26,10 @@
 #include <linux/regulator/of_regulator.h>
 #include <linux/regulator/machine.h>
 #include <linux/iio/consumer.h>
+#include <linux/bitops.h>
+#include <linux/nabu-charge-limit.h>
 #include <linux/pmic-voter.h>
+#include <linux/workqueue.h>
 #include "smb5-reg.h"
 #include "smb5-lib.h"
 #include "schgm-flash.h"
@@ -254,6 +257,14 @@ struct smb5 {
 	struct smb_charger	chg;
 	struct dentry		*dfs_root;
 	struct smb_dt_props	dt;
+	struct delayed_work	charge_limit_work;
+	struct notifier_block	charge_limit_nb;
+	struct mutex		charge_limit_lock;
+	bool			charge_limit_registered;
+	bool			charge_limit_enabled;
+	bool			charge_limit_holding;
+	bool			charge_limit_dirty;
+	bool			charge_limit_stopping;
 };
 
 static struct smb_charger *__smbchg;
@@ -4806,6 +4817,294 @@ struct usbpd *smb_get_usbpd(void)
 }
 EXPORT_SYMBOL(smb_get_usbpd);
 
+#define NABU_CHARGE_LIMIT_VOTER	"NABU_SOC_LIMIT"
+#define NABU_CHARGE_LIMIT_STOP	80
+#define NABU_CHARGE_LIMIT_START	78
+
+/* The Pad 5 has one wired charging port and one SMB5 instance. */
+static bool nabu_limit_requested;
+static unsigned long nabu_limit_ready_paths;
+
+bool nabu_charge_limit_requested(void)
+{
+	return READ_ONCE(nabu_limit_requested);
+}
+EXPORT_SYMBOL_GPL(nabu_charge_limit_requested);
+
+void nabu_charge_limit_path_ready(enum nabu_charge_path path, bool ready)
+{
+	if (ready && nabu_charge_limit_requested())
+		set_bit(path, &nabu_limit_ready_paths);
+	else
+		clear_bit(path, &nabu_limit_ready_paths);
+}
+EXPORT_SYMBOL_GPL(nabu_charge_limit_path_ready);
+
+static void smb5_charge_limit_request(struct smb_charger *chg, bool request)
+{
+	if (request == nabu_charge_limit_requested())
+		return;
+
+	if (request) {
+		clear_bit(NABU_CHARGE_PATH_PPS, &nabu_limit_ready_paths);
+		clear_bit(NABU_CHARGE_PATH_QC, &nabu_limit_ready_paths);
+	}
+	WRITE_ONCE(nabu_limit_requested, request);
+	power_supply_changed(chg->batt_psy);
+}
+
+static bool smb5_charge_pump_is_off(const char *name, bool require_supply)
+{
+	struct power_supply *pump;
+	union power_supply_propval val;
+	int rc;
+
+	pump = power_supply_get_by_name(name);
+	if (!pump)
+		return !require_supply;
+
+	rc = power_supply_get_property(pump, POWER_SUPPLY_PROP_CHARGING_ENABLED,
+				       &val);
+	power_supply_put(pump);
+
+	return !rc && !val.intval;
+}
+
+static int smb5_charge_limit_release(struct smb5 *chip)
+{
+	struct smb_charger *chg = &chip->chg;
+	int rc;
+
+	rc = vote(chg->chg_disable_votable, NABU_CHARGE_LIMIT_VOTER, false, 0);
+	/* vote() caches the election even when its hardware callback fails. */
+	if (rc < 0 || chip->charge_limit_dirty) {
+		if (is_client_vote_enabled(chg->chg_disable_votable,
+					   NABU_CHARGE_LIMIT_VOTER)) {
+			rc = rc < 0 ? rc : -EIO;
+			goto failed;
+		}
+		rc = rerun_election(chg->chg_disable_votable);
+	}
+	if (rc < 0)
+		goto failed;
+
+	chip->charge_limit_dirty = false;
+	if (chip->charge_limit_holding) {
+		chip->charge_limit_holding = false;
+		dev_info(chg->dev, "charge limit: released\n");
+		power_supply_changed(chg->batt_psy);
+	}
+	return 0;
+
+failed:
+	chip->charge_limit_dirty = true;
+	dev_err_ratelimited(chg->dev, "charge limit release failed: %d\n", rc);
+	return rc;
+}
+
+static void smb5_charge_limit_vote(struct smb5 *chip, bool hold)
+{
+	struct smb_charger *chg = &chip->chg;
+	int rc;
+
+	/* Recover a failed release even if the feature is disabled/unplugged. */
+	if (chip->charge_limit_dirty) {
+		smb5_charge_limit_release(chip);
+		return;
+	}
+	if (chip->charge_limit_holding == hold)
+		return;
+	if (!hold) {
+		smb5_charge_limit_release(chip);
+		return;
+	}
+
+	rc = vote(chg->chg_disable_votable, NABU_CHARGE_LIMIT_VOTER, true, 0);
+	if (rc < 0) {
+		/* Fail open: withdraw only our vote, then force a fresh election. */
+		chip->charge_limit_dirty = true;
+		dev_err_ratelimited(chg->dev, "charge limit hold failed: %d\n", rc);
+		smb5_charge_limit_release(chip);
+		return;
+	}
+
+	chip->charge_limit_holding = true;
+	dev_info(chg->dev, "charge limit: holding\n");
+	power_supply_changed(chg->batt_psy);
+}
+
+static bool smb5_charge_limit_can_hold(struct smb_charger *chg)
+{
+	int type = READ_ONCE(chg->real_charger_type);
+	int pd = READ_ONCE(chg->pd_active);
+
+	if (pd == POWER_SUPPLY_PD_PPS_ACTIVE &&
+	    !test_bit(NABU_CHARGE_PATH_PPS, &nabu_limit_ready_paths))
+		return false;
+
+	if ((type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
+	     type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5) &&
+	    !test_bit(NABU_CHARGE_PATH_QC, &nabu_limit_ready_paths))
+		return false;
+
+	return smb5_charge_pump_is_off("bq2597x-standalone", chg->use_bq_pump) &&
+	       smb5_charge_pump_is_off("bq2597x-slave", false);
+}
+
+static void smb5_charge_limit_work(struct work_struct *work)
+{
+	struct smb5 *chip = container_of(to_delayed_work(work), struct smb5,
+					charge_limit_work);
+	struct smb_charger *chg = &chip->chg;
+	union power_supply_propval val;
+	unsigned long interval = 10 * HZ;
+	bool present, request = false;
+
+	mutex_lock(&chip->charge_limit_lock);
+	present = !smblib_get_prop_usb_present(chg, &val) && val.intval;
+	if (chip->charge_limit_enabled && present &&
+	    !smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_CAPACITY, &val) &&
+	    val.intval >= 0 && val.intval <= 100) {
+		request = val.intval >= NABU_CHARGE_LIMIT_STOP ||
+			(nabu_charge_limit_requested() &&
+			 val.intval > NABU_CHARGE_LIMIT_START);
+	}
+
+	if (request) {
+		smb5_charge_limit_request(chg, true);
+		smb5_charge_limit_vote(chip, smb5_charge_limit_can_hold(chg));
+		if (!chip->charge_limit_holding)
+			interval = HZ;
+	} else {
+		smb5_charge_limit_vote(chip, false);
+		if (!chip->charge_limit_dirty || !present)
+			smb5_charge_limit_request(chg, false);
+	}
+
+	if (!chip->charge_limit_stopping &&
+	    ((chip->charge_limit_enabled && present) ||
+	     chip->charge_limit_holding || chip->charge_limit_dirty))
+		schedule_delayed_work(&chip->charge_limit_work, interval);
+	mutex_unlock(&chip->charge_limit_lock);
+}
+
+static int smb5_charge_limit_event(struct notifier_block *nb,
+				    unsigned long event, void *data)
+{
+	struct smb5 *chip = container_of(nb, struct smb5, charge_limit_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && READ_ONCE(chip->charge_limit_enabled) &&
+	    (!strcmp(psy->desc->name, "usb") || !strcmp(psy->desc->name, "bms") ||
+	     !strcmp(psy->desc->name, "bq2597x-standalone")))
+		mod_delayed_work(system_wq, &chip->charge_limit_work, 0);
+
+	return NOTIFY_OK;
+}
+
+static ssize_t charge_limit_80_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct smb5 *chip = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(chip->charge_limit_enabled));
+}
+
+static ssize_t charge_limit_80_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct smb5 *chip = dev_get_drvdata(dev);
+	bool enabled;
+	int rc;
+
+	rc = kstrtobool(buf, &enabled);
+	if (rc < 0)
+		return rc;
+
+	mutex_lock(&chip->charge_limit_lock);
+	WRITE_ONCE(chip->charge_limit_enabled, enabled);
+	mod_delayed_work(system_wq, &chip->charge_limit_work, 0);
+	mutex_unlock(&chip->charge_limit_lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(charge_limit_80);
+
+/* 0: no hold vote, 1: our hold vote accepted, -1: recovery pending.
+ * This is not a measurement of battery current or a bypass-mode indicator.
+ */
+static ssize_t charge_limit_active_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct smb5 *chip = dev_get_drvdata(dev);
+	int state;
+
+	mutex_lock(&chip->charge_limit_lock);
+	state = chip->charge_limit_dirty ? -1 : chip->charge_limit_holding;
+	mutex_unlock(&chip->charge_limit_lock);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", state);
+}
+static DEVICE_ATTR_RO(charge_limit_active);
+
+static void smb5_charge_limit_init(struct smb5 *chip)
+{
+	struct device *dev = chip->chg.dev;
+	int rc;
+
+	mutex_init(&chip->charge_limit_lock);
+	INIT_DELAYED_WORK(&chip->charge_limit_work, smb5_charge_limit_work);
+	chip->charge_limit_nb.notifier_call = smb5_charge_limit_event;
+	rc = power_supply_reg_notifier(&chip->charge_limit_nb);
+	if (rc)
+		goto fail;
+
+	rc = device_create_file(dev, &dev_attr_charge_limit_active);
+	if (rc) {
+		power_supply_unreg_notifier(&chip->charge_limit_nb);
+		goto fail;
+	}
+
+	rc = device_create_file(dev, &dev_attr_charge_limit_80);
+	if (rc) {
+		device_remove_file(dev, &dev_attr_charge_limit_active);
+		power_supply_unreg_notifier(&chip->charge_limit_nb);
+		goto fail;
+	}
+
+	chip->charge_limit_registered = true;
+	return;
+
+fail:
+	dev_warn(dev, "could not register experimental charge limit: %d\n", rc);
+}
+
+static void smb5_charge_limit_deinit(struct smb5 *chip)
+{
+	int attempt;
+
+	if (!chip->charge_limit_registered)
+		return;
+
+	device_remove_file(chip->chg.dev, &dev_attr_charge_limit_80);
+	device_remove_file(chip->chg.dev, &dev_attr_charge_limit_active);
+	power_supply_unreg_notifier(&chip->charge_limit_nb);
+	mutex_lock(&chip->charge_limit_lock);
+	WRITE_ONCE(chip->charge_limit_enabled, false);
+	chip->charge_limit_stopping = true;
+	mutex_unlock(&chip->charge_limit_lock);
+	cancel_delayed_work_sync(&chip->charge_limit_work);
+	for (attempt = 0; attempt < 3; attempt++) {
+		smb5_charge_limit_vote(chip, false);
+		if (!chip->charge_limit_dirty && !chip->charge_limit_holding)
+			break;
+	}
+	if (chip->charge_limit_dirty)
+		dev_err(chip->chg.dev, "charge limit: unresolved release on teardown\n");
+	smb5_charge_limit_request(&chip->chg, false);
+	chip->charge_limit_registered = false;
+}
+
 static int smb5_probe(struct platform_device *pdev)
 {
 	struct smb5 *chip;
@@ -5016,6 +5315,7 @@ static int smb5_probe(struct platform_device *pdev)
 
 	pr_info("QPNP SMB5 probed successfully\n");
 	smblib_support_liquid_feature(chg);
+	smb5_charge_limit_init(chip);
 
 	return rc;
 
@@ -5033,6 +5333,8 @@ static int smb5_remove(struct platform_device *pdev)
 	struct smb5 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
 
+	smb5_charge_limit_deinit(chip);
+
 	/* force enable APSD */
 	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,
 				BC1P2_SRC_DETECT_BIT, BC1P2_SRC_DETECT_BIT);
@@ -5047,6 +5349,8 @@ static void smb5_shutdown(struct platform_device *pdev)
 {
 	struct smb5 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
+
+	smb5_charge_limit_deinit(chip);
 
 	/* disable all interrupts */
 	smb5_disable_interrupts(chg);
