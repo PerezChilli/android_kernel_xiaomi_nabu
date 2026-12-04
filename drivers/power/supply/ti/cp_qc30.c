@@ -50,6 +50,7 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/poll.h>
+#include <linux/nabu-charge-limit.h>
 #include <linux/pmic-voter.h>
 
 #include "cp_qc30.h"
@@ -610,7 +611,7 @@ static int cp_get_qc_pulse_cnt(void)
 
 static int cp_reset_vbus_volt(void)
 {
-	int ret;
+	int ret = 0;
 	int qc3p5_reset_vbus_retry = 0;
 	struct power_supply *psy;
 	union power_supply_propval val = {0,};
@@ -619,14 +620,16 @@ static int cp_reset_vbus_volt(void)
 		cp_update_fc_status();
 		pr_err("vbat=%d,vbus=%d\n", pm_state.bq2597x.vbat_volt, pm_state.bq2597x.vbus_volt);
 		while (pm_state.bq2597x.vbus_volt > 6550) {
-			cp_tune_vbus_volt(VOLT_DOWN);
+			ret = cp_tune_vbus_volt(VOLT_DOWN);
+			if (ret)
+				return ret;
 			cp_update_fc_status();
 			qc3p5_reset_vbus_retry++;
 			usleep_range(10000, 10010);
 			pr_err("qc3p5_reset_vbus_retry=%d,vbus=%d\n", qc3p5_reset_vbus_retry, pm_state.bq2597x.vbus_volt);
 			if (qc3p5_reset_vbus_retry > 300) {
 				pr_err("Failed to reset qc3.5 adapter volt to 6.55v or less\n");
-				break;
+				return -ETIMEDOUT;
 			}
 		}
 	} else {
@@ -1188,12 +1191,67 @@ void cp_statemachine(unsigned int port)
 	}
 }
 
+static bool qc_charge_limit_paused;
+static bool qc_charge_limit_fixed_vbus;
+
+static bool cp_pause_for_charge_limit(void)
+{
+	bool qc_active = pm_state.usb_present &&
+		(pm_state.usb_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
+		 pm_state.usb_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5);
+
+	if (!qc_active || !nabu_charge_limit_requested()) {
+		if (READ_ONCE(qc_charge_limit_paused)) {
+			WRITE_ONCE(qc_charge_limit_paused, false);
+			qc_charge_limit_fixed_vbus = false;
+			nabu_charge_limit_path_ready(NABU_CHARGE_PATH_QC, false);
+			if (!qc_active)
+				cp_move_state(CP_STATE_DISCONNECT);
+			else if (pm_state.state != CP_STATE_STOP_CHARGE)
+				cp_move_state(CP_STATE_ENTRY);
+		}
+		return false;
+	}
+
+	WRITE_ONCE(qc_charge_limit_paused, true);
+	if (cp_check_fc_enabled() ||
+	    (pm_state.bq2597x.charge_enabled &&
+	     (cp_enable_fc(false) || cp_check_fc_enabled() ||
+	      pm_state.bq2597x.charge_enabled)))
+		goto retry;
+
+	if (!qc_charge_limit_fixed_vbus) {
+		if (cp_reset_vbus_volt())
+			goto retry;
+		qc_charge_limit_fixed_vbus = true;
+	}
+
+	cp_update_sw_status();
+	if (pm_state.state != CP_STATE_STOP_CHARGE &&
+	    !pm_state.bq2597x.bat_therm_fault &&
+	    (!pm_state.sw_chager.charge_enabled || pm_state.sw_chager.charge_limited) &&
+	    cp_enable_sw(true))
+		goto retry;
+
+	nabu_charge_limit_path_ready(NABU_CHARGE_PATH_QC, true);
+	schedule_delayed_work(&pm_state.qc3_pm_work, 10 * HZ);
+	return true;
+
+retry:
+	nabu_charge_limit_path_ready(NABU_CHARGE_PATH_QC, false);
+	schedule_delayed_work(&pm_state.qc3_pm_work, HZ);
+	return true;
+}
+
 static void cp_workfunc(struct work_struct *work)
 {
 	cp_get_usb_type();
 
 	cp_update_sw_status();
 	cp_update_fc_status();
+	cp_get_usb_present();
+	if (cp_pause_for_charge_limit())
+		return;
 
 	cp_statemachine(0);
 
@@ -1222,6 +1280,12 @@ static int cp_qc30_notifier_call(struct notifier_block *nb,
 	static bool usb_hvdcp3_on;
 	if (ev != PSY_EVENT_PROP_CHANGED)
 		return NOTIFY_OK;
+
+	if (!strcmp(psy->desc->name, "battery") &&
+	    (pm_state.usb_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
+	     pm_state.usb_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5) &&
+	    READ_ONCE(qc_charge_limit_paused) != nabu_charge_limit_requested())
+		mod_delayed_work(system_wq, &pm_state.qc3_pm_work, 0);
 
 	if (strcmp(psy->desc->name, "usb") == 0) {
 		cp_get_usb_type();

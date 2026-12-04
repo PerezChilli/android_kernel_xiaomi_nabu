@@ -23,6 +23,7 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/poll.h>
+#include <linux/nabu-charge-limit.h>
 #include <linux/pmic-voter.h>
 
 #include "pd_policy_manager.h"
@@ -973,7 +974,6 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 	int ret;
 	int rc = 0;
 	static int tune_vbus_retry;
-	static bool stop_sw;
 	static bool recover;
 	int effective_fcc_val = 0;
 	int thermal_level = 0, capacity;
@@ -981,7 +981,7 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 
 	switch (pdpm->state) {
 	case PD_PM_STATE_ENTRY:
-		stop_sw = false;
+		pdpm->stop_sw = false;
 		recover = false;
 
 		usbpd_pm_check_slowly_charging_enabled(pdpm);
@@ -1123,7 +1123,7 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		ret = usbpd_pm_fc2_charge_algo(pdpm);
 		if (ret == PM_ALGO_RET_THERM_FAULT) {
 			pr_info("Move to stop charging:%d\n", ret);
-			stop_sw = true;
+			pdpm->stop_sw = true;
 			usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
 			break;
 		} else if (ret == PM_ALGO_RET_OTHER_FAULT || ret == PM_ALGO_RET_TAPER_DONE) {
@@ -1165,10 +1165,10 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER,
 					false, 0);
 
-		if (!stop_sw && (!pdpm->sw.charge_enabled || pdpm->sw.charge_limited)) {
+		if (!pdpm->stop_sw && (!pdpm->sw.charge_enabled || pdpm->sw.charge_limited)) {
 			usbpd_pm_enable_sw(pdpm, true);
 		}
-		if (stop_sw && (pdpm->sw.charge_enabled || pdpm->sw.charge_limited))
+		if (pdpm->stop_sw && (pdpm->sw.charge_enabled || pdpm->sw.charge_limited))
 			usbpd_pm_enable_sw(pdpm, false);
 		usbpd_pm_update_sw_status(pdpm);
 
@@ -1196,11 +1196,69 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 	return rc;
 }
 
+static bool usbpd_pm_pause_for_charge_limit(struct usbpd_pm *pdpm)
+{
+	if (!nabu_charge_limit_requested()) {
+		if (READ_ONCE(pdpm->charge_limit_paused)) {
+			WRITE_ONCE(pdpm->charge_limit_paused, false);
+			pdpm->charge_limit_fixed_pdo = false;
+			nabu_charge_limit_path_ready(NABU_CHARGE_PATH_PPS, false);
+			if (!pdpm->stop_sw)
+				usbpd_pm_move_state(pdpm, PD_PM_STATE_ENTRY);
+		}
+		return false;
+	}
+
+	WRITE_ONCE(pdpm->charge_limit_paused, true);
+	if (usbpd_pm_check_cp_enabled(pdpm) ||
+	    (pdpm->cp.charge_enabled &&
+	     (usbpd_pm_enable_cp(pdpm, false) ||
+	      usbpd_pm_check_cp_enabled(pdpm) || pdpm->cp.charge_enabled)))
+		goto retry;
+
+	if (pm_config.cp_sec_enable &&
+	    (usbpd_pm_check_cp_sec_enabled(pdpm) ||
+	     (pdpm->cp_sec.charge_enabled &&
+	      (usbpd_pm_enable_cp_sec(pdpm, false) ||
+	       usbpd_pm_check_cp_sec_enabled(pdpm) || pdpm->cp_sec.charge_enabled))))
+		goto retry;
+
+	if (!pdpm->charge_limit_fixed_pdo) {
+		if (usbpd_select_pdo(pdpm->pd, 1, 0, 0))
+			goto retry;
+		pdpm->charge_limit_fixed_pdo = true;
+		if (pdpm->fcc_votable)
+			vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER, false, 0);
+	}
+
+	usbpd_pm_update_cp_status(pdpm);
+	usbpd_pm_update_sw_status(pdpm);
+	if (!pdpm->stop_sw && !pdpm->cp.bat_therm_fault &&
+	    (!pdpm->sw.charge_enabled || pdpm->sw.charge_limited) &&
+	    usbpd_pm_enable_sw(pdpm, true))
+		goto retry;
+
+	nabu_charge_limit_path_ready(NABU_CHARGE_PATH_PPS, true);
+	if (READ_ONCE(pdpm->pd_active))
+		schedule_delayed_work(&pdpm->pm_work, 10 * HZ);
+	return true;
+
+retry:
+	nabu_charge_limit_path_ready(NABU_CHARGE_PATH_PPS, false);
+	if (READ_ONCE(pdpm->pd_active))
+		schedule_delayed_work(&pdpm->pm_work, HZ);
+	return true;
+}
+
 static void usbpd_pm_workfunc(struct work_struct *work)
 {
 	struct usbpd_pm *pdpm = container_of(work, struct usbpd_pm,
 					pm_work.work);
 	int internal = PM_WORK_RUN_NORMAL_INTERVAL;
+
+	if (READ_ONCE(pdpm->pd_active) && pdpm->pps_supported &&
+	    usbpd_pm_pause_for_charge_limit(pdpm))
+		return;
 
 	usbpd_pm_update_sw_status(pdpm);
 	usbpd_pm_update_cp_status(pdpm);
@@ -1226,6 +1284,10 @@ static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 	union power_supply_propval pval = {0, };
 
 	cancel_delayed_work_sync(&pdpm->pm_work);
+	WRITE_ONCE(pdpm->charge_limit_paused, false);
+	pdpm->charge_limit_fixed_pdo = false;
+	pdpm->stop_sw = false;
+	nabu_charge_limit_path_ready(NABU_CHARGE_PATH_PPS, false);
 
 	if (pdpm->fcc_votable)
 		vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER,
@@ -1363,6 +1425,11 @@ static int usbpd_psy_notifier_cb(struct notifier_block *nb,
 
 	if (!pdpm->cp_psy || !pdpm->usb_psy)
 		return NOTIFY_OK;
+
+	if (!strcmp(psy->desc->name, "battery") && READ_ONCE(pdpm->pd_active) &&
+	    READ_ONCE(pdpm->pps_supported) &&
+	    READ_ONCE(pdpm->charge_limit_paused) != nabu_charge_limit_requested())
+		mod_delayed_work(system_wq, &pdpm->pm_work, 0);
 
 	if (psy == pdpm->cp_psy || psy == pdpm->usb_psy) {
 		spin_lock_irqsave(&pdpm->psy_change_lock, flags);
