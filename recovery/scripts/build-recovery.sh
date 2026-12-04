@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Xiaomi Pad 5 / nabu-v-oss source tree; isolated out-of-tree build.
-# Requires GNU make, bc, flex, bison, Python 3 and Clang/LLD 20.1.8.
+# Requires GNU make, bc, flex, bison, Python 3 and ClangBuiltLinux/LLD 20.1.8.
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROFILE="$(cat "$SRC/recovery/BUILD_PROFILE")"
 OUT="${OUT:-$SRC/../out-nabu-$PROFILE}"
 : "${LLVM_BIN:?Provide absolute path to Clang/LLD 20.1.8 /bin directory}"
 export PATH="$LLVM_BIN:$PATH"
-[[ "$(clang --version | head -1)" == *'20.1.8'* ]] || { echo 'ERROR: requires Clang 20.1.8' >&2; exit 1; }
-[[ "$(ld.lld --version)" == *'20.1.8'* ]] || { echo 'ERROR: requires LLD 20.1.8' >&2; exit 1; }
+[[ "$(clang --version | head -1)" == *'ClangBuiltLinux clang version 20.1.8'* ]] || { echo 'ERROR: requires ClangBuiltLinux clang 20.1.8' >&2; exit 1; }
+[[ "$(ld.lld --version)" == *'ClangBuiltLinux LLD 20.1.8'* ]] || { echo 'ERROR: requires ClangBuiltLinux LLD 20.1.8' >&2; exit 1; }
 mkdir -p "$OUT" "$OUT/firmware"
 # Android vendor source stores embedded firmware as Intel HEX. For O= builds,
 # pre-convert it into the output tree: .gen.S references O=/firmware/*.bin.
@@ -29,7 +29,13 @@ for sub in uapi/asm asm; do
         obj="arch/arm64/include/generated/$sub"
 done
 cp "$SRC/recovery/profile-reference.config" "$OUT/.config"
-ARGS=(O="$OUT" ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+# Optional compiler cache; preserve plain clang for existing local builds.
+CC_CMD=clang
+if [[ "${USE_CCACHE:-0}" == 1 ]]; then
+    command -v ccache >/dev/null || { echo 'ERROR: USE_CCACHE requires ccache' >&2; exit 1; }
+    CC_CMD="ccache clang"
+fi
+ARGS=(O="$OUT" ARCH=arm64 "CC=$CC_CMD" "KCFLAGS=${KCFLAGS:--Wno-error=unused-but-set-variable}" LD=ld.lld AR=llvm-ar NM=llvm-nm
       OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
       LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu-)
 if [[ -f "$SRC/recovery/BUILD_METADATA.env" ]]; then

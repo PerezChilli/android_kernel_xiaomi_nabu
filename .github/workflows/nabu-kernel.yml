@@ -1,0 +1,183 @@
+name: NABU kernel build
+on:
+  push:
+    branches:
+      - nabu-w-oss
+      - nabu-w-oss-bk
+      - nabu-w-oss-bks
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nabu-kernel-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      KBUILD_BUILD_USER: perezchilli
+      KBUILD_BUILD_HOST: build-host
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate branch and select profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile="$(cat recovery/BUILD_PROFILE)"
+          case "$GITHUB_REF_NAME" in
+            nabu-w-oss) test "$profile" = no-root ;;
+            nabu-w-oss-bk) test "$profile" = bk ;;
+            nabu-w-oss-bks) test "$profile" = bks ;;
+            *) echo "Unsupported branch"; exit 1 ;;
+          esac
+          source recovery/BUILD_METADATA.env
+          echo "PROFILE=$profile" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_TIMESTAMP=$KBUILD_BUILD_TIMESTAMP" >> "$GITHUB_ENV"
+          test -f include/linux/nabu-charge-limit.h
+          git rev-parse HEAD
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          packages=(bc bison flex build-essential libssl-dev libelf-dev libncurses-dev dwarves gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio rsync xz-utils libtinfo6 ccache)
+          missing=()
+          for pkg in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null | grep -qx installed; then
+              missing+=("$pkg")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${missing[@]}"
+          fi
+      - name: Restore ClangBuiltLinux archive
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nabu-cbl-cache
+          key: cbl-kernelorg-x64-20.1.8-v1
+      - name: Fetch and check ClangBuiltLinux 20.1.8
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nabu-cbl-cache"
+          cd "$RUNNER_TEMP/nabu-cbl-cache"
+          archive=llvm-20.1.8-x86_64.tar.xz
+          if [[ ! -s "$archive" ]]; then
+            curl --proto '=https' -fL --retry 3 -o "$archive" "https://cdn.kernel.org/pub/tools/llvm/files/$archive"
+            test "$(stat -c %s "$archive")" = 128957520
+          fi
+          test "$(stat -c %s "$archive")" = 128957520
+          printf '%s  %s\n' '107e13529d11710bb8d8dc5005aea42f286c7cb23099d72d0e993bbab1bf6400' "$archive" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Save ClangBuiltLinux archive
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nabu-cbl-cache
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+      - name: Extract toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/llvm20"
+          tar -xJf "$RUNNER_TEMP/nabu-cbl-cache/llvm-20.1.8-x86_64.tar.xz" -C "$RUNNER_TEMP/llvm20" --strip-components=1
+          "$RUNNER_TEMP/llvm20/bin/clang" --version | tee "$RUNNER_TEMP/clang-version.txt"
+          "$RUNNER_TEMP/llvm20/bin/ld.lld" --version | tee "$RUNNER_TEMP/lld-version.txt"
+          grep -q 'ClangBuiltLinux clang version 20.1.8' "$RUNNER_TEMP/clang-version.txt"
+          grep -q '20.1.8' "$RUNNER_TEMP/lld-version.txt"
+          df -h "$RUNNER_TEMP"
+      - name: Restore incremental compiler cache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nabu-ccache
+          key: ccache-ubuntu24-x64-cbl20.1.8-${{ env.PROFILE }}-r24flags-v1-${{ hashFiles('recovery/profile-reference.config') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-ubuntu24-x64-cbl20.1.8-${{ env.PROFILE }}-r24flags-v1-${{ hashFiles('recovery/profile-reference.config') }}-
+      - name: Configure ccache
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$RUNNER_TEMP/nabu-ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
+          echo "USE_CCACHE=1" >> "$GITHUB_ENV"
+          ccache --version
+          ccache --zero-stats
+      - name: Compile and validate kernel
+        id: compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LLVM_BIN="$RUNNER_TEMP/llvm20/bin"
+          export OUT="$RUNNER_TEMP/nabu-build-out"
+          mkdir -p "$OUT"
+          bash recovery/scripts/build-recovery.sh 2>&1 | tee "$OUT/charge-limit-build.log"
+          test -s "$OUT/arch/arm64/boot/Image.gz-dtb"
+          grep -qx 'CONFIG_QPNP_SMB5_NABU=y' "$OUT/.config"
+          test -s "$OUT/arch/arm64/boot/Image"
+          cmp "$OUT/.config" recovery/profile-reference.config
+          case "$PROFILE" in
+            no-root) grep -qx '# CONFIG_KSU is not set' "$OUT/.config" ;;
+            bk) grep -qx 'CONFIG_KSU=y' "$OUT/.config"; grep -qx '# CONFIG_KSU_SUSFS is not set' "$OUT/.config" ;;
+            bks) grep -qx 'CONFIG_KSU=y' "$OUT/.config"; grep -qx 'CONFIG_KSU_SUSFS=y' "$OUT/.config" ;;
+          esac
+          python3 - "$OUT/arch/arm64/boot/Image" "$PROFILE" "$KBUILD_BUILD_VERSION" <<'PY'
+          import sys
+          from pathlib import Path
+          image = Path(sys.argv[1]).read_bytes()
+          suffix = {"no-root": "", "bk": "-bk", "bks": "-bks"}[sys.argv[2]]
+          assert image[56:60] == b"ARM\x64", "Invalid ARM64 Image header"
+          prefix = ("Linux version 4.14.180-bpf-os3" + suffix + " ").encode()
+          pos = image.index(prefix)
+          banner = image[pos:image.index(b"\x00", pos)]
+          assert ("#" + sys.argv[3] + " SMP").encode() in banner, banner
+          assert b"ClangBuiltLinux clang version 20.1.8" in banner, banner
+          for name in (b"charge_limit_80", b"charge_limit_active", b"NABU_SOC_LIMIT"):
+              assert name + b"\x00" in image, name
+          print(banner.decode(errors="replace"))
+          PY
+          mkdir -p "$RUNNER_TEMP/nabu-artifact"
+          cp "$OUT/arch/arm64/boot/"{Image,Image.gz-dtb} "$RUNNER_TEMP/nabu-artifact/"
+          cp "$OUT/.config" "$RUNNER_TEMP/nabu-artifact/kernel.config"
+          cp "$OUT/reference-config.diff" "$RUNNER_TEMP/nabu-artifact/"
+          cp "$RUNNER_TEMP/nabu-cbl-cache/SHA256SUMS" "$RUNNER_TEMP/nabu-artifact/toolchain.sha256"
+          cp "$RUNNER_TEMP/"{clang,lld}-version.txt "$RUNNER_TEMP/nabu-artifact/"
+          git rev-parse HEAD > "$RUNNER_TEMP/nabu-artifact/ci-commit.txt"
+          printf "%s\n" "$PROFILE" > "$RUNNER_TEMP/nabu-artifact/profile.txt"
+          printf "%s\n" "$KBUILD_BUILD_VERSION" > "$RUNNER_TEMP/nabu-artifact/build-number.txt"
+          cd "$RUNNER_TEMP/nabu-artifact"
+          sha256sum Image Image.gz-dtb kernel.config reference-config.diff ci-commit.txt profile.txt build-number.txt toolchain.sha256 clang-version.txt lld-version.txt > SHA256SUMS
+      - name: Report compiler cache statistics
+        if: always() && steps.compile.outcome != 'skipped' && steps.compile.outcome != 'cancelled'
+        run: |
+          ccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save incremental compiler cache
+        if: always() && steps.compile.outcome != 'skipped' && steps.compile.outcome != 'cancelled' && steps.ccache-restore.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nabu-ccache
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NABU-R${{ env.KBUILD_BUILD_VERSION }}-${{ env.PROFILE }}-build-log
+          path: ${{ runner.temp }}/nabu-build-out/charge-limit-build.log
+          if-no-files-found: warn
+      - name: Upload verified kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NABU-R${{ env.KBUILD_BUILD_VERSION }}-${{ env.PROFILE }}-kernel
+          path: ${{ runner.temp }}/nabu-artifact/
+          if-no-files-found: error
+          retention-days: 30

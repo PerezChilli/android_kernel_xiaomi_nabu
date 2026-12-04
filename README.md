@@ -20,6 +20,7 @@ Linux kernel source tree for **Xiaomi Pad 5 (nabu)**, adapted for **HyperOS 3 / 
 - **KGSL / Adreno A640** telemetry and experimental profiling work; hardware-counter accuracy is not yet established for every path.
 - Display DSI/ESD interrupt initialization adjustments.
 - Battery fuel-gauge cycle-count consistency and power-supply uevent safeguards.
+- R26 wired smart charging / 80% charge limit (v3), disabled by default; see [runtime interface and tests](docs/CHARGE-LIMIT.md).
 - IPv4 routing race fix adapted from Linux upstream.
 - Optional BakaSU and SUSFS integration, selected by branch and Kconfig.
 
@@ -35,58 +36,9 @@ This matches the integrated BakaSU kernel revision `7b65bde` (`v4.2.0-rc3-7b65bd
 
 ## Building
 
-Build on **Linux** (Ubuntu/Debian or another environment with a case-sensitive filesystem). A typical macOS APFS checkout is case-insensitive and cannot hold every source file correctly (`xt_DSCP.c` and `xt_dscp.c` are different files); do not build from such a checkout. A Linux VM or WSL2 with files stored in the Linux filesystem is suitable.
+Use the verified ClangBuiltLinux/LLD **20.1.8** distribution on a case-sensitive Linux filesystem. R26 uses a branch-specific tracked configuration, the required vendor warning policy, and optional ccache. See [complete build and packaging instructions](docs/BUILDING.md), including the exact toolchain archive and SHA-256, Linux dependencies, local and GitHub Actions builds, configuration verification, and Android boot-image packaging.
 
-The kernel variants are configured for **Clang/LLD 20.1.8**. The tracked script uses the selected branch's `recovery/BUILD_PROFILE` and `recovery/profile-reference.config` (there is no need to substitute a generic defconfig). It checks the compiler versions before building.
-
-**1. Install host dependencies (Ubuntu/Debian example):**
-
-```bash
-sudo apt update
-sudo apt install -y git build-essential bc bison flex python3 \
-  libssl-dev libelf-dev libncurses-dev \
-  gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-```
-
-Install **Clang and LLD 20.1.8** separately and make sure the same toolchain directory also contains `llvm-ar`, `llvm-nm`, `llvm-objcopy`, `llvm-objdump` and `llvm-strip`.
-
-**2. Clone the repository and select a kernel variant:**
-
-```bash
-git clone https://github.com/PerezChilli/android_kernel_xiaomi_nabu.git
-cd android_kernel_xiaomi_nabu
-git switch nabu-w-oss-bk
-```
-
-Use `nabu-w-oss` for **no-root**, `nabu-w-oss-bk` for **BakaSU**, or `nabu-w-oss-bks` for **BakaSU + SUSFS**. Each branch has its own tracked kernel configuration.
-
-**3. Build the kernel:**
-
-```bash
-export LLVM_BIN=/absolute/path/to/clang-20.1.8/bin
-"$LLVM_BIN/clang" --version
-"$LLVM_BIN/ld.lld" --version
-JOBS="$(nproc)" bash recovery/scripts/build-recovery.sh
-```
-
-The script performs an out-of-tree build, prepares the required firmware and generated headers, restores the branch-specific configuration, and builds `Image.gz-dtb`.
-
-Some older vendor drivers may report Clang 20.1.8 `-Werror=unused-but-set-variable` errors. Treat these as build issues to investigate, not a reason to disable required Kconfig options. Earlier recovery experiments used `KCFLAGS=-Wno-error=unused-but-set-variable` as a narrowly scoped diagnostic workaround; such builds still require full verification.
-
-**4. Inspect the result:**
-
-```bash
-PROFILE="$(cat recovery/BUILD_PROFILE)"
-OUT="../out-nabu-$PROFILE"
-ls -lh "$OUT/arch/arm64/boot/Image.gz-dtb"
-cat "$OUT/reference-config.diff"
-```
-
-By default, build output is stored in `../out-nabu-<profile>/`. The `reference-config.diff` file should be inspected for changes introduced by `olddefconfig`; a nonempty diff may indicate configuration drift. Override the output path with `OUT=/absolute/output/directory` if needed.
-
-> **Important:** this procedure builds the kernel (`Image.gz-dtb`), **not** a flashable Android `boot.img`. Packaging a boot image requires matching boot-header parameters, device-specific boot components/ramdisk and separate verification. Do not treat a successful compilation as a successful device boot test.
-
-For build-system details, see [`recovery/scripts/build-recovery.sh`](recovery/scripts/build-recovery.sh) and the tracked [`recovery/`](recovery/) files.
+The [GitHub Actions workflow](.github/workflows/nabu-kernel.yml) builds each main branch and publishes checked kernel artifacts. A successful build alone does not certify device stability.
 
 ## Source provenance and credits
 
