@@ -15,6 +15,8 @@
 - **Battery uevent:** bound optional BMS properties against the available uevent environment space, reserving capacity for the mandatory trailing `SEQNUM` and preserving essential battery fields. Keep the kernel overflow diagnostics enabled rather than suppressing warnings.
 - **Power-supply sysfs permissions:** set the relevant attribute mode to `0644` rather than world-writable `0666`.
 
+- **Wired charge limit (R26):** integrate the v3 nabu SMB5 charge-limit driver and coordination with TI QC/PPS policy and USB PD policy engine. Default disabled; stop at BMS SOC 80%, resume at 78%. Supports SDP/CDP/DCP/Type-C, fixed PD, QC2, PPS and QC3/3+. PPS/QC fallback requests the existing safe fixed-voltage path and stops the charge pump before applying the driver's own charge-disable vote; release restores normal charge policy. Fail open if readiness cannot be confirmed. See [charge limit and test procedure](CHARGE-LIMIT.md). No change to branch-specific root configuration. Hardware validation is separate from build success.
+
 ## Networking
 
 - **Route and socket destination lifetime (R22–R24):** port upstream IPv4 fix `5018c59607a5`, and retire replaced FNHE routes to the uncached route list so an in-flight RCU reader does not lose the device reference prematurely. Reconcile the `dst_ops::negative_advice` callback contract across IPv4, IPv6, XFRM and DECnet: invalidate `sk_dst_cache` before releasing its socket-owned destination reference, avoiding stale cached routes after negative advice. The corrections target identified lifetime hazards; absence of all kernel memory-corruption paths is not yet established.
